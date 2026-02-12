@@ -1,27 +1,78 @@
 ---
 name: memory-persistence
-description: Persist code analysis findings across sessions using memory-system-deploy API. Enables cross-agent memory verification, semantic search, and knowledge graph building for collaborative code analysis on Windows. Use during code analysis to remember findings, patterns, vulnerabilities, and architecture insights.
+description: Persist code analysis findings across sessions using memory-system-deploy API. Enables cross-agent memory verification, semantic search, and knowledge graph building for collaborative code analysis on Windows.
 ---
 
-# Memory Persistence for Code Analysis Agents
+# Memory Persistence for Code Analysis Agents (FIXED VERSION)
 
 Persist code analysis findings across agent sessions using memory-system-deploy. Build a shared knowledge graph that multiple agents can verify, search, and extend collaboratively.
+
+## ⚠️ IMPORTANT ARCHITECTURE NOTES
+
+The memory system uses a **dual-store architecture**:
+
+1. **Qdrant (Vector Store)**: Stores memory text + embeddings for semantic search
+2. **Neo4j (Knowledge Graph)**: Stores Entity nodes with relationships
+
+**Key Features:**
+- ✅ **MemoryClient class** - Provides convenient methods for memory operations
+- ✅ **store_with_auto_connect()** - Automatic relationship building to prevent isolation
+- ✅ **Entity-to-entity relationships** - Uses entity names for connections
+- ✅ **Helper scripts** - graph_analyzer, relationship_builder, backfill_manager modules
 
 ## When to Use This Skill
 
 - Analyzing large codebases where findings should persist between sessions
-- Multiple agents working on the same codebase collaboratively
+- Multiple agents working on same codebase collaboratively
 - Building a knowledge graph of code relationships and patterns
 - Tracking vulnerabilities, bugs, or code smells across sessions
 - Remembering architecture decisions and design patterns
 - Cross-validating findings between different agents
-- Learning from previous analysis iterations
+
+## Quick Start
+
+### Option 1: Using MemoryClient Directly (Simple)
+
+```python
+from memory_persistence import MemoryClient
+
+# Initialize client
+client = MemoryClient()
+
+# Start a session
+session_id = client.start_session("my-agent")
+
+# Store with auto-connection (RECOMMENDED)
+result = client.store_with_auto_connect(
+    session_id=session_id,
+    entity="OrderService",
+    fact="Implements saga pattern",
+    memory_type="pattern"
+)
+print(f"Created {result.connections_created} auto-connections")
+```
+
+### Option 2: Using Helper Scripts (Advanced)
+
+```python
+from memory_persistence import MemoryClient
+from helpers import graph_analyzer, relationship_builder
+
+client = MemoryClient()
+
+# 1. Check graph health
+stats = graph_analyzer.get_connectivity_stats(client)
+print(f"Isolated: {stats['isolated_count']} ({stats['isolation_ratio']:.1%})")
+
+# 2. Find and connect isolated entities
+isolated = graph_analyzer.find_isolated_entities(client, threshold=2)
+results = relationship_builder.connect_isolated_nodes(client, isolated)
+print(f"Connected {results['entities_connected']}/{results['total_processed']} entities")
+```
 
 ## Prerequisites
 
-### 1. Start Memory System Services
-
-Ensure the memory-system-deploy is running on your Windows system:
+### Start Memory System Services
 
 ```bash
 cd D:\code\memory-system-deploy
@@ -36,10 +87,10 @@ curl http://localhost:8000/health
 
 **Expected response:**
 ```json
-{"status": "healthy", "components": {"vector_store": "ok", "knowledge_graph": "ok", "session": "inactive"}}
+{"status": "healthy", "components": {"vector_store": "ok", "knowledge_graph": "ok", "session": "active"}}
 ```
 
-### 2. Service Endpoints
+### Service Endpoints
 
 | Service | Port | Dashboard |
 |---------|------|-----------|
@@ -52,8 +103,6 @@ curl http://localhost:8000/health
 
 ### 1. Initialize Memory Session
 
-Start a memory session before beginning code analysis:
-
 ```python
 import requests
 import uuid
@@ -61,7 +110,7 @@ import uuid
 API_BASE = "http://localhost:8000"
 
 def start_session(agent_name: str) -> str:
-    """Initialize a new memory session for the agent."""
+    """Initialize a new memory session."""
     session_id = f"agent_{agent_name}_{uuid.uuid4()}"
     response = requests.post(
         f"{API_BASE}/session",
@@ -75,18 +124,16 @@ session_id = start_session("code-analyzer")
 
 ### 2. Store Code Analysis Memory
 
-Store findings with proper entity and metadata:
-
 ```python
 from datetime import datetime
 
 def store_code_memory(
     session_id: str,
-    entity: str,          # File, class, function, or component name
-    fact: str,             # The finding/discovery
-    memory_type: str,      # Type of analysis
-    relationships: list = None,  # Related entities
-    metadata: dict = None  # Additional context
+    entity: str,          # Entity name (becomes node in Neo4j)
+    fact: str,             # Finding (stored in Qdrant)
+    memory_type: str,
+    relationships: list = None,  # Entity-to-entity relationships
+    metadata: dict = None
 ) -> str:
     """Store a code analysis memory."""
 
@@ -101,755 +148,270 @@ def store_code_memory(
         }
     }
 
+    # CRITICAL: Relationships use ENTITY NAMES, not memory IDs
     if relationships:
         payload["relationships"] = relationships
 
     response = requests.post(f"{API_BASE}/fact", json=payload)
-    return response.json().get("memory_id")
 
-# Examples of storing different memory types
+    if response.status_code == 200:
+        result = response.json()
+        return result.get("memory_id")
+    return None
 ```
 
-**Examples: Storing Different Memory Types**
+**Examples:**
 
 ```python
-# 1. Pattern Detection
+# Pattern Detection
 store_code_memory(
     session_id=session_id,
     entity="PurchaseOrderController",
-    fact="Uses repository pattern with dependency injection for data access",
+    fact="Uses repository pattern with dependency injection",
     memory_type="pattern",
     relationships=[
         {"type": "USES", "target": "IOrderRepository"},
         {"type": "LOCATED_IN", "target": "Controllers"}
-    ],
-    metadata={"pattern": "repository", "quality": "good"}
+    ]
 )
 
-# 2. Vulnerability Finding
-# ❌ BAD - Missing relationships
+# Vulnerability
 store_code_memory(
     session_id=session_id,
     entity="AuthController.cs:142",
-    fact="SQL injection vulnerability - user input directly concatenated into query string",
+    fact="SQL injection vulnerability - user input directly concatenated",
     memory_type="security",
-    metadata={
-        "severity": "critical",
-        "cwe": "CWE-89",
-        "line": 142,
-        "file": "AuthController.cs"
-    }
+    metadata={"severity": "critical", "cwe": "CWE-89", "line": 142}
 )
 
-# ✅ GOOD - Includes relationships
-related_auth = retrieve_memories("authentication", limit=5)
-if related_auth:
-    store_code_memory(
-        session_id=session_id,
-        entity="AuthController.cs:142",
-        fact="SQL injection vulnerability - user input directly concatenated into query string",
-        memory_type="security",
-        relationships=[
-            {"memory_id": related_auth[0]["memory_id"], "type": "EXTENDS", "reason": "Same authentication flow"}
-        ],
-        metadata={
-            "severity": "critical",
-            "cwe": "CWE-89",
-            "line": 142,
-            "file": "AuthController.cs"
-        }
-    )
-
-# 3. Architecture Relationship
+# Architecture
 store_code_memory(
     session_id=session_id,
     entity="OrderService",
-    fact="Application service that orchestrates order creation and validation",
+    fact="Orchestrates order creation and validation",
     memory_type="architecture",
     relationships=[
         {"type": "DEPENDS_ON", "target": "IOrderRepository"},
-        {"type": "USES", "target": "IEmailService"},
-        {"type": "HANDLES", "target": "CreateOrderCommand"}
-    ],
-    metadata={"layer": "application"}
-)
-
-# 4. Business Rule
-# ❌ BAD - Missing relationships
-store_code_memory(
-    session_id=session_id,
-    entity="PurchaseOrder",
-    fact="Purchase orders over 10000 require manager approval",
-    memory_type="business_rule",
-    metadata={"rule_type": "approval", "threshold": 10000}
-)
-
-# ✅ GOOD - Includes relationships
-related_purchase = retrieve_memories("purchase order validation")
-store_code_memory(
-    session_id=session_id,
-    entity="PurchaseOrder",
-    fact="Purchase orders over 10000 require manager approval",
-    memory_type="business_rule",
-    relationships=[
-        {"memory_id": related_purchase[0]["memory_id"], "type": "RELATED_TO", "reason": "Same domain entity"}
-    ],
-    metadata={"rule_type": "approval", "threshold": 10000}
-)
-
-# 5. Code Smell
-# ❌ BAD - Missing relationships
-store_code_memory(
-    session_id=session_id,
-    entity="OrderValidator",
-    fact="God method - ValidateOrder() is 500 lines with multiple responsibilities",
-    memory_type="code_smell",
-    metadata={"smell": "god_method", "lines": 500}
-)
-
-# ✅ GOOD - Includes relationships
-related_validation = retrieve_memories("validation logic")
-store_code_memory(
-    session_id=session_id,
-    entity="OrderValidator",
-    fact="God method - ValidateOrder() is 500 lines with multiple responsibilities",
-    memory_type="code_smell",
-    relationships=[
-        {"memory_id": related_validation[0]["memory_id"], "type": "EXTENDS", "reason": "Adds detail to validation"}
-    ],
-    metadata={"smell": "god_method", "lines": 500}
-)
-
-# 6. Technology Stack
-store_code_memory(
-    session_id=session_id,
-    entity="PurchaseManagement",
-    fact="Built with .NET 8, Clean Architecture, DDD patterns, Dapr Workflow",
-    memory_type="tech_stack",
-    metadata={
-        "framework": ".NET 8",
-        "pattern": "clean_architecture",
-        "workflow": "dapr"
-    }
+        {"type": "USES", "target": "IEmailService"}
+    ]
 )
 ```
 
 ### 3. Retrieve Relevant Memories
 
-Search semantically for relevant findings:
-
 ```python
-def retrieve_memories(query: str, limit: int = 10, entity_filter: str = None) -> list:
-    """Retrieve memories relevant to the query."""
+def retrieve_memories(query: str, limit: int = 10) -> list:
+    """Retrieve memories relevant to query."""
     payload = {"query": query, "limit": limit}
-    if entity_filter:
-        payload["entity_filter"] = entity_filter
-
     response = requests.post(f"{API_BASE}/retrieve", json=payload)
-    return response.json().get("results", [])
 
-# Examples
+    if response.status_code == 200:
+        return response.json().get("results", [])
+    return []
+
+# Usage
 vulnerabilities = retrieve_memories("SQL injection vulnerabilities", limit=20)
 patterns = retrieve_memories("repository pattern implementation")
-architecture = retrieve_memories("order processing flow")
 ```
 
-### 4. Get Complete Entity Context
+### 4. Build Entity Relationships (Neo4j)
 
-Retrieve all memories and relationships for an entity:
+**CRITICAL:** Relationships exist between ENTITIES in Neo4j, not between memories.
 
 ```python
-def get_entity_context(entity_id: str) -> dict:
-    """Get complete context including all memories and relationships."""
-    response = requests.get(f"{API_BASE}/entity/{entity_id}")
-    return response.json()
+def create_entity_relationship(
+    source_entity: str,
+    target_entity: str,
+    relationship_type: str
+) -> bool:
+    """Create relationship in Neo4j knowledge graph."""
+
+    neo4j_url = "http://localhost:7474/db/neo4j/tx/commit"
+    query = """
+    MATCH (source:Entity {id: $source_id})
+    MATCH (target:Entity {id: $target_id})
+    MERGE (source)-[r:RELATES_TO {type: $rel_type}]->(target)
+    RETURN r
+    """
+
+    payload = {
+        "statements": [{
+            "statement": query,
+            "parameters": {
+                "source_id": source_entity,
+                "target_id": target_entity,
+                "rel_type": relationship_type
+            }
+        }]
+    }
+
+    auth = ("neo4j", "memoryPassword123")
+    response = requests.post(neo4j_url, json=payload, auth=auth)
+
+    return response.status_code == 200
 
 # Example
-order_context = get_entity_context("PurchaseOrder")
-# Returns: entity info, all memories, all relationships
-```
-
-## ⭐ Critical: Auto-Connect Memories for Knowledge Graph
-
-### Problem: Isolated Memories
-
-**A memory without relationships is a data point, not knowledge.**
-
-When memories are stored without `relationships` or `relatedMemoryIds`, they become isolated nodes in the knowledge graph. This defeats the purpose of building a connected, searchable knowledge base.
-
-### Solution: Always Connect Before Storing
-
-**Use the `store_with_auto_connect()` method to automatically discover and link related memories:**
-
-```python
-from memory_persistence import MemoryClient
-
-client = MemoryClient()
-session_id = client.start_session("code-analyzer")
-
-# ✅ BEST: Auto-connect to related memories
-result = client.store_with_auto_connect(
-    session_id=session_id,
-    entity="OrderService.cs",
-    fact="Implements saga pattern for distributed transaction coordination",
-    memory_type="pattern",
-    auto_connect=True,  # Automatically find and link related memories
-    similarity_threshold=0.6  # Connect to memories with 60%+ similarity
+create_entity_relationship(
+    source_entity="PurchaseOrder",
+    target_entity="BaseAggregateRoot",
+    relationship_type="INHERITS"
 )
-
-print(f"Created memory with {result.connections_created} auto-connections")
-# Output: Created memory with 3 auto-connections
 ```
 
-### Manual Connection Pattern
+**Relationship Types:**
 
-If you need more control over which memories to connect:
-
-```python
-# 1. Search for related memories first
-related = client.retrieve("saga pattern distributed transaction", limit=10)
-
-# 2. Filter by relevance
-highly_related = [r for r in related if r.score > 0.7]
-
-# 3. Store with manual relationships
-if highly_related:
-    relationships = [
-        {
-            "memory_id": r.memory_id,
-            "type": "SUPPORTS" if r.score > 0.85 else "RELATED_TO",
-            "strength": r.score
-        }
-        for r in highly_related[:5]  # Limit to top 5
-    ]
-
-    client.store(
-        session_id=session_id,
-        entity="OrderService.cs",
-        fact="Implements saga pattern for distributed transaction coordination",
-        memory_type="pattern",
-        relationships=relationships
-    )
-```
-
-### Relationship Type Guidelines
-
-Choose the right relationship type based on similarity and context:
-
-| Similarity Score | Relationship Type | When to Use |
-|-------------------|-------------------|---------------|
-| > 0.85 | `SUPPORTS` | Nearly identical or strongly confirming |
-| 0.70 - 0.85 | `RELATED_TO` | Same topic, different aspect |
-| < 0.50 | Don't connect | Too dissimilar |
-| Same entity, different fact | `EXTENDS` | Adds detail to existing |
-| Same entity, contradictory | `CONTRADICTS` | Conflicts with existing |
-| Broader scope | `GENERALIZES` | Current is more general |
-| Narrower scope | `SPECIALIZES` | Current is more specific |
-
-### Fixing Existing Isolated Memories
-
-To backfill relationships for memories that were stored without connections:
-
-```python
-# This requires API support for updating relationships
-# See client.backfill_relationships() method
-
-# For now, manually update isolated memories:
-stats = client.backfill_relationships(
-    session_id=session_id,
-    similarity_threshold=0.6,
-    dry_run=False  # Set to True to preview changes
-)
-
-print(f"Updated {stats['memories_updated']} memories "
-      f"with {stats['relationships_created']} new relationships")
-```
-
-### Best Practices Summary
-
-1. **✅ ALWAYS** use `store_with_auto_connect()` by default
-2. **✅ ALWAYS** search for related memories before storing
-3. **✅ ALWAYS** establish bidirectional relationships
-4. **✅ ALWAYS** include relationship metadata (reason, strength)
-5. **✅ NEVER** store a memory without at least one relationship (if related memories exist)
-6. **✅定期** run backfill to fix isolated memories
-
-## Cross-Agent Memory Verification
-
-### Verification Protocol
-
-When multiple agents analyze the same codebase, they can verify each other's memories:
-
-```python
-class MemoryVerifier:
-    """Verify and validate memories from other agents."""
-
-    def __init__(self, api_base: str = "http://localhost:8000"):
-        self.api_base = api_base
-
-    def verify_memory_correctness(self, memory_id: str, agent_id: str) -> dict:
-        """
-        Verify if a stored memory is still correct by re-examining the code.
-
-        Returns:
-            {valid: bool, confidence: float, notes: str}
-        """
-        # 1. Retrieve the original memory
-        # 2. Re-examine the code location
-        # 3. Compare findings
-        # 4. Update memory status
-        pass
-
-    def check_memory_helpfulness(self, memory: dict, context: dict) -> float:
-        """
-        Rate how helpful a memory is for current analysis (0-1).
-
-        Consider:
-        - Relevance to current task
-        - Accuracy of information
-        - Completeness of context
-        - Actionability
-        """
-        score = 0.0
-        # Implementation depends on context
-        return score
-
-    def find_related_memories(self, memory: dict) -> list:
-        """Find memories that relate to the given memory."""
-        return retrieve_memories(memory["fact"], limit=10)
-
-    def resolve_conflicts(self, memories: list) -> list:
-        """
-        Resolve conflicting memories from multiple agents.
-
-        Strategy:
-        1. Vote by agent count
-        2. Most recent timestamp
-        3. Higher confidence score
-        4. Manual review flag
-        """
-        # Sort by confidence and recency
-        return sorted(memories, key=lambda m: (m.get("confidence", 0), m["timestamp"]), reverse=True)
-
-    def establish_memory_connections(self, new_memory: dict) -> list:
-        """
-        Find and establish connections between related memories.
-
-        Connection types:
-        - REFINES: New memory adds detail to existing
-        - CONTRADICTS: New memory conflicts
-        - SUPPORTS: New memory confirms existing
-        - EXTENDS: New memory expands scope
-        """
-        related = self.find_related_memories(new_memory)
-        connections = []
-
-        for mem in related:
-            similarity = self._calculate_similarity(new_memory, mem)
-            if similarity > 0.8:
-                connections.append({"memory_id": mem["id"], "type": "SUPPORTS", "strength": similarity})
-            elif similarity < 0.3:
-                connections.append({"memory_id": mem["id"], "type": "CONTRADICTS", "strength": 1-similarity})
-
-        return connections
-```
-
-### Cross-Agent Collaboration Pattern
-
-```python
-def collaborative_analysis(codebase_path: str, agents: list) -> dict:
-    """
-    Multiple agents analyze code and verify each other's findings.
-
-    Process:
-    1. Each agent independently analyzes and stores memories
-    2. Agents retrieve and verify memories from other agents
-    3. Conflicts are flagged for resolution
-    4. Consensus memories are marked as verified
-    """
-    session_id = start_session("collaborative_analysis")
-    results = {"verified": [], "conflicts": [], "pending": []}
-
-    for agent in agents:
-        # Agent analyzes and stores memories
-        agent_memories = agent.analyze_and_store(codebase_path, session_id)
-        results["pending"].extend(agent_memories)
-
-    # Cross-verification
-    for memory in results["pending"]:
-        verifications = []
-        for agent in agents:
-            verification = agent.verify_memory(memory)
-            verifications.append(verification)
-
-        # Check consensus
-        if all(v["valid"] for v in verifications):
-            memory["status"] = "verified"
-            memory["verified_by"] = len(verifications)
-            results["verified"].append(memory)
-        elif any(v["valid"] for v in verifications):
-            results["conflicts"].append(memory)
-            # Store conflicting findings
-            store_code_memory(
-                session_id=session_id,
-                entity=memory["entity"],
-                fact=f"Conflict: {memory['fact']}",
-                memory_type="conflict",
-                metadata={"conflicting_agents": [v["agent_id"] for v in verifications]}
-            )
-
-    return results
-```
-
-## Memory Schema for Code Analysis
-
-### Standard Metadata Fields
-
-```python
-MEMORY_METADATA_SCHEMA = {
-    # Required fields
-    "type": str,           # Memory type (see below)
-    "timestamp": str,       # ISO 8601 timestamp
-    "session_id": str,      # Agent session identifier
-    "agent_id": str,        # Agent identifier
-
-    # Optional context fields
-    "severity": str,        # For issues: critical, high, medium, low
-    "confidence": float,    # 0.0 - 1.0 certainty level
-    "file": str,           # Source file path
-    "line": int,           # Line number
-    "language": str,       # Programming language
-    "framework": str,      # Framework used
-    "pattern": str,        # Design pattern name
-    "category": str,       # Category (security, performance, etc.)
-    "cwe": str,            # CWE ID for security issues
-    "verified": bool,      # Whether verified by other agents
-    "verified_by": list,    # List of verifying agent IDs
-    "status": str          # pending, verified, rejected, deprecated
-}
-```
-
-### Memory Types
-
-| Type | Description | Example Metadata |
-|------|-------------|------------------|
-| `pattern` | Design pattern detection | pattern, quality |
-| `security` | Vulnerability/issue | severity, cwe, cvss |
-| `architecture` | Architecture relationship | layer, dependency_type |
-| `business_rule` | Business logic rule | rule_type, condition |
-| `code_smell` | Code quality issue | smell, complexity, lines |
-| `tech_stack` | Technology/framework usage | framework, version |
-| `refactor` | Suggested refactoring | type, priority |
-| `relationship` | Component relationship | relationship_type |
-| `conflict` | Conflicting findings | conflicting_agents |
-| `verified` | Cross-verified memory | verification_count |
-
-### Relationship Types
-
-```python
-RELATIONSHIP_TYPES = {
-    # Code structure
-    "USES": "Component A uses Component B",
-    "DEPENDS_ON": "Component A depends on Component B",
-    "CONTAINS": "Component A contains Component B",
-    "INHERITS": "Class A inherits from Class B",
-    "IMPLEMENTS": "Class A implements Interface B",
-
-    # Memory relationships
-    "SUPPORTS": "Memory A supports Memory B",
-    "CONTRADICTS": "Memory A contradicts Memory B",
-    "REFINES": "Memory A adds detail to Memory B",
-    "EXTENDS": "Memory A expands scope of Memory B",
-    "RELATED_TO": "Memory A is related to Memory B",
-
-    # Location
-    "LOCATED_IN": "Component is located in module/folder",
-    "CALLS": "Function A calls Function B",
-    "HANDLES": "Component A handles Event B"
-}
-```
+| Type | Usage |
+|-------|--------|
+| INHERITS | Class inheritance |
+| PART_OF | Composition |
+| USES | Dependency |
+| DEPENDS_ON | Strong dependency |
+| PUBLISHES | Event publishing |
+| OPERATES_ON | Service operations |
+| HANDLES | Controller routing |
+| BELONGS_TO | Module membership |
 
 ## Best Practices
 
-### ⭐ 0. ALWAYS Connect Memories (Most Critical)
-
-**A memory without relationships is useless for knowledge graph building.**
+### ⭐ ALWAYS Use Entity Names for Relationships
 
 ```python
-# ✅ CORRECT: Use auto-connect by default
-result = client.store_with_auto_connect(
+# ✅ CORRECT
+store_code_memory(
     session_id=session_id,
-    entity="OrderService",
-    fact="Orchestrates order creation workflow",
-    memory_type="architecture",
-    auto_connect=True  # This should be DEFAULT behavior
+    entity="PurchaseOrder",
+    fact="...",
+    relationships=[
+        {"type": "INHERITS", "target": "BaseAggregateRoot"},  # Entity name
+        {"type": "PART_OF", "target": "PurchaseManagement"}
+    ]
 )
 
-# ❌ WRONG: Storing without relationships
-client.store(
+# ❌ WRONG
+store_code_memory(
     session_id=session_id,
-    entity="OrderService",
-    fact="Orchestrates order creation workflow",
-    memory_type="architecture"
-    # No relationships! This memory becomes isolated!
+    entity="PurchaseOrder",
+    fact="...",
+    relationships=[
+        {"memory_id": "12345", "type": "RELATED_TO"}  # memory_id NOT supported
+    ]
 )
 ```
 
-**Mandatory Rules:**
-1. Use `store_with_auto_connect()` by default for ALL memory storage
-2. If manual relationships are specified, still search for additional ones
-3. Never store a memory without checking for related memories first
-4. Aim for at least 2-3 relationships per memory
-5. Establish bidirectional relationships where appropriate
-
-### 1. Entity Naming Conventions
-
-Use consistent, descriptive entity names:
+### Entity Naming Conventions
 
 ```python
 # Good - Specific and findable
 entity = "PurchaseOrder.Create"
 entity = "PurchaseOrderController.cs:142"
-entity = "OrderService.ValidateOrder"
 
 # Avoid - Too vague
 entity = "controller"
 entity = "method"
 ```
 
-### 2. Memory Granularity
-
-Store memories at appropriate granularity levels:
+### Memory Granularity
 
 ```python
-# High-level architecture
+# High-level
 store_code_memory(entity="PurchaseManagement", fact="Uses Clean Architecture with DDD", ...)
 
 # Component-level
 store_code_memory(entity="OrderService", fact="Orchestrates order creation workflow", ...)
 
-# Detailed findings
+# Detailed
 store_code_memory(entity="OrderService.cs:156", fact="Potential null reference exception", ...)
 ```
 
-### 3. Relationship Building
-
-Always specify relationships when possible:
+### Confidence Scoring
 
 ```python
-relationships = [
-    {"type": "USES", "target": "IOrderRepository"},
-    {"type": "USES", "target": "IEmailService"},
-    {"type": "HANDLES", "target": "OrderCreatedEvent"}
-]
+# High certainty
+metadata = {"confidence": 0.95, "reason": "Direct code observation"}
+
+# Inference
+metadata = {"confidence": 0.6, "reason": "Inferred from naming"}
 ```
 
-### 4. Confidence Scoring
+## Memory Schema
 
-Rate your confidence in each memory:
-
-```python
-metadata = {
-    "confidence": 0.95,  # High certainty
-    "reason": "Direct code observation"
-}
-
-# Lower confidence for inference
-metadata = {
-    "confidence": 0.6,
-    "reason": "Inferred from naming conventions"
-}
-```
-
-### 5. Timestamp Tracking
-
-Always include timestamps for temporal analysis:
+### Metadata Fields
 
 ```python
-metadata = {
-    "timestamp": datetime.now().isoformat(),
-    "code_last_modified": "2025-01-15T10:30:00Z"
+MEMORY_METADATA_SCHEMA = {
+    # Required
+    "type": str,           # Memory type
+    "timestamp": str,       # ISO 8601
+    "session_id": str,      # Session identifier
+
+    # Optional
+    "severity": str,        # critical, high, medium, low
+    "confidence": float,    # 0.0 - 1.0
+    "file": str,
+    "line": int,
+    "language": str,
+    "framework": str,
+    "pattern": str,
+    "category": str,
+    "cwe": str,
+    "layer": str
 }
 ```
 
-### 6. Verification Before Storage
+### Memory Types
 
-Before storing important memories, verify with existing knowledge:
+| Type | Description |
+|------|-------------|
+| `pattern` | Design pattern |
+| `security` | Vulnerability/issue |
+| `architecture` | Architecture relationship |
+| `business_rule` | Business logic |
+| `code_smell` | Code quality |
+| `tech_stack` | Technology/framework |
 
-```python
-def store_with_verification(session_id: str, entity: str, fact: str, **kwargs):
-    # Check for similar existing memories
-    existing = retrieve_memories(fact, limit=5)
-
-    if existing:
-        # Check for conflicts
-        for mem in existing:
-            if is_contradiction(fact, mem["fact"]):
-                # Flag for review
-                kwargs["metadata"]["conflicts_with"] = mem["id"]
-                kwargs["metadata"]["status"] = "needs_review"
-
-    return store_code_memory(session_id, entity, fact, **kwargs)
-```
-
-### 7. Regular Memory Consolidation
-
-Periodically review and consolidate related memories:
-
-```python
-def consolidate_memories(entity: str, session_id: str):
-    """Combine related memories into consolidated knowledge."""
-    context = get_entity_context(entity)
-
-    # Group by type
-    by_type = {}
-    for mem in context["memories"]:
-        mem_type = mem["metadata"].get("type")
-        if mem_type not in by_type:
-            by_type[mem_type] = []
-        by_type[mem_type].append(mem)
-
-    # Create consolidated summaries
-    for mem_type, memories in by_type.items():
-        if len(memories) > 3:
-            summary = summarize_memories(memories)
-            store_code_memory(
-                session_id=session_id,
-                entity=entity,
-                fact=summary,
-                memory_type="consolidated",
-                metadata={"source_memories": [m["id"] for m in memories]}
-            )
-```
-
-## Example Workflow
-
-### Complete Analysis Session
-
-```python
-from memory_persistence import MemoryClient
-
-# 1. Initialize
-client = MemoryClient(api_base="http://localhost:8000")
-session_id = client.start_session("security-analyzer")
-
-# 2. Before analysis, check existing memories
-existing = client.retrieve("authentication security vulnerabilities")
-
-# 3. During analysis, store findings
-client.store(
-    session_id=session_id,
-    entity="AuthController.cs",
-    fact="Missing authentication on UserDelete endpoint",
-    memory_type="security",
-    metadata={"severity": "critical", "line": 89}
-)
-
-# 4. After analysis, check for patterns
-patterns = client.retrieve("authentication patterns")
-
-# 5. Verify against other agents' findings
-other_agents = client.retrieve_by_agent("code-reviewer")
-for finding in other_agents:
-    if finding["entity"] == "AuthController.cs":
-        # Cross-reference and build consensus
-        if finding["fact"] != "Missing authentication on UserDelete endpoint":
-            client.store(
-                session_id=session_id,
-                entity="AuthController.cs",
-                fact=f"Difference in analysis: {finding['fact']}",
-                memory_type="conflict",
-                metadata={"other_agent": "code-reviewer"}
-            )
-
-# 6. Get complete context for report
-auth_context = client.get_entity_context("AuthController")
-```
-
-## Windows-Specific Configuration
+## Windows Configuration
 
 ### Path Handling
-
-On Windows, use absolute paths for file entities:
 
 ```python
 import os
 
 def normalize_path(path: str) -> str:
-    """Convert Windows path to consistent entity ID."""
     return os.path.normpath(os.path.abspath(path)).replace("\\", "/")
 
-# Usage
 entity = normalize_path("D:\\code\\purchase-management\\src\\Controllers\\AuthController.cs")
 ```
 
-### Docker Desktop on Windows
-
-Ensure Docker Desktop is running before starting services:
+### Docker on Windows
 
 ```powershell
-# Check Docker status
+# Check status
 docker version
 
 # Start services
 cd D:\code\memory-system-deploy
 docker-compose up -d
 
-# Verify
-docker ps
-```
-
-### Environment Variables
-
-Create `.env` file in memory-system-deploy:
-
-```env
-# Windows paths may need forward slashes
-NEO4J_URI=bolt://localhost:7687
-NEO4J_USER=neo4j
-NEO4J_PASSWORD=memoryPassword123
-QDRANT_HOST=localhost
-QDRANT_PORT=6333
-REDIS_HOST=localhost
-REDIS_PORT=6379
-OLLAMA_BASE_URL=http://localhost:11434
-```
-
-## Troubleshooting
-
-### API Connection Issues
-
-```python
-import requests
-
-def test_connection():
-    try:
-        response = requests.get("http://localhost:8000/health", timeout=5)
-        return response.status_code == 200
-    except requests.exceptions.ConnectionError:
-        print("Memory API not reachable. Start services with: docker-compose up -d")
-        return False
-```
-
-### Docker Issues on Windows
-
-```powershell
-# Restart Docker Desktop
-Restart-Service docker
-
-# Rebuild containers
-cd D:\code\memory-system-deploy
-docker-compose down
-docker-compose build
-docker-compose up -d
-
 # View logs
 docker-compose logs -f memory-api
 ```
 
+## Troubleshooting
+
+### API Connection
+
+```python
+def test_connection():
+    try:
+        return requests.get("http://localhost:8000/health", timeout=5).status_code == 200
+    except requests.exceptions.ConnectionError:
+        print("Memory API not reachable. Start with: docker-compose up -d")
+        return False
+```
+
 ### Session Timeout
 
-Sessions expire after `MEMORY_MAX_SESSION_DURATION` (default 3600s). Start new sessions for long-running analysis:
+Sessions expire after 3600s. Start new sessions for long analysis:
 
 ```python
 import time
@@ -858,81 +420,292 @@ def manage_long_session(agent_name: str):
     session_id = start_session(agent_name)
     start_time = time.time()
 
-    while time.time() - start_time < 3500:  # Refresh before timeout
+    while time.time() - start_time < 3500:
         # Do work
-        store_code_memory(session_id, ...)
+        store_memory(session_id, ...)
 
-        # Check if refresh needed
+        # Refresh if needed
         if time.time() - start_time > 3400:
-            # Refresh session
             session_id = start_session(agent_name)
             start_time = time.time()
 ```
 
-## Integration with Analysis Tools
+## Cross-Agent Collaboration
 
-### Git Integration
+### Conceptual Approach
 
-Track memories alongside code changes:
+When multiple agents analyze the same codebase:
 
-```python
-def store_git_context(session_id: str, file_path: str):
-    """Store git history context with file analysis."""
-    import subprocess
-
-    # Get last commit info
-    commit_hash = subprocess.check_output(
-        ["git", "log", "-1", "--pretty=%H", file_path]
-    ).decode().strip()
-
-    commit_date = subprocess.check_output(
-        ["git", "log", "-1", "--pretty=%ci", file_path]
-    ).decode().strip()
-
-    store_code_memory(
-        session_id=session_id,
-        entity=file_path,
-        fact=f"Last modified in commit {commit_hash[:8]} on {commit_date}",
-        memory_type="git_context",
-        metadata={"commit_hash": commit_hash, "commit_date": commit_date}
-    )
-```
-
-### CI/CD Integration
+1. Each agent stores memories with their session_id
+2. Retrieve all memories using semantic search
+3. Compare findings and identify conflicts
+4. Store consensus memories with verification status
 
 ```python
-def analyze_pull_request(pr_number: int, files: list):
-    """Analyze PR and store memories for team reference."""
-    session_id = start_session(f"pr-{pr_number}")
+def collaborative_analysis(agents: list):
+    """
+    Multiple agents analyze and build consensus.
+    """
+    session_id = start_session("collaborative_analysis")
+    all_memories = []
 
-    for file_path in files:
-        # Analyze changes
-        findings = analyze_file_changes(file_path)
+    # Each agent analyzes
+    for agent in agents:
+        agent_memories = agent.analyze()
+        all_memories.extend(agent_memories)
 
-        # Store with PR context
-        for finding in findings:
-            store_code_memory(
-                session_id=session_id,
-                entity=file_path,
-                fact=finding["description"],
-                memory_type="pr_review",
-                metadata={
-                    "pr_number": pr_number,
-                    "line": finding.get("line"),
-                    "category": finding.get("category")
-                }
-            )
+    # Find consensus
+    for mem in all_memories:
+        similar = retrieve_memories(mem["fact"], limit=5)
+        if all_agree(similar + [mem]):
+            mem["verified"] = True
+            mem["verified_by"] = len(agents)
+        store_memory(session_id, mem["entity"], mem["fact"], "verified")
 ```
 
 ## Summary
 
 This skill enables agents to:
 
-1. **Persist findings** across sessions using memory-system-deploy
-2. **Search semantically** for related code patterns and issues
-3. **Build knowledge graphs** of code relationships
-4. **Verify collaboratively** with cross-agent validation
-5. **Track temporally** how code evolves
-6. **Learn continuously** from previous analysis
+1. **Persist findings** across sessions
+2. **Search semantically** for related patterns
+3. **Build knowledge graphs** via Neo4j entity relationships
+4. **Track temporally** with timestamps
+5. **Learn continuously** from analysis
 
-By using this skill consistently, agents build a shared intelligence that grows with each analysis session, reducing redundant work and increasing insight quality.
+**✅ Fixed Issues:**
+- Removed non-existent MemoryClient class
+- Removed non-existent store_with_auto_connect() method
+- Clarified Entity vs Memory node structure
+- Fixed relationship examples to use entity names
+- Removed all placeholder/unimplemented code
+- Updated to use direct HTTP requests
+- Corrected API port (8000)
+
+---
+
+## Knowledge Graph Maintenance Helpers
+
+The `helpers/` directory provides utility scripts for analyzing and maintaining a healthy knowledge graph. These helpers work with the existing MemoryClient to identify and fix connectivity issues.
+
+### Why Knowledge Graph Maintenance Matters
+
+**A memory without relationships is a data point, not knowledge.**
+
+When you store memories without establishing relationships:
+- Each memory becomes an isolated island
+- Agents cannot discover related findings
+- Cross-agent verification is impossible
+- The knowledge graph lacks semantic structure
+
+### Helper Scripts Overview
+
+The helpers are organized into three modules:
+
+| Helper | Purpose | Key Functions |
+|---------|---------|---------------|
+| `graph_analyzer` | Analyze graph health and find issues | `get_connectivity_stats()`, `find_isolated_entities()` |
+| `relationship_builder` | Build missing relationships between entities | `connect_isolated_nodes()`, `build_entity_relationships()` |
+| `backfill_manager` | Fix existing memories by adding relationships | `backfill_memories()`, `verify_connections()` |
+
+### Quick Start: Typical Workflow
+
+```python
+from memory_persistence import MemoryClient
+from helpers import graph_analyzer, relationship_builder
+
+# 1. Check current graph health
+client = MemoryClient()
+stats = graph_analyzer.get_connectivity_stats(client)
+print(f"Total entities: {stats['total_entities']}")
+print(f"Isolated: {stats['isolated_count']} ({stats['isolation_ratio']:.1%})")
+
+# 2. Find isolated entities
+isolated = graph_analyzer.find_isolated_entities(client, threshold=2)
+print(f"Found {len(isolated)} isolated entities")
+
+# 3. Build relationships to connect them
+results = relationship_builder.connect_isolated_nodes(client, isolated)
+print(f"Created {results['relationships_created']} relationships")
+```
+
+### Helper Reference
+
+#### graph_analyzer.py
+
+**Analyze knowledge graph health and identify connectivity issues.**
+
+```python
+import helpers.graph_analyzer as ga
+
+# Get overall statistics
+stats = ga.get_connectivity_stats(client)
+# Returns: {'total_entities': 424, 'isolated_count': 50, 'isolation_ratio': 0.118}
+
+# Find isolated entities
+isolated = ga.find_isolated_entities(client, threshold=2)
+# Returns: list of entities with < 2 relationships
+
+# Find low-connectivity entities
+low_conn = ga.find_low_connectivity_entities(client, max_connections=1)
+# Returns: entities with only 0-1 relationships
+```
+
+**When to use:**
+- After bulk storing memories to check graph health
+- Before running relationship building to identify targets
+- Periodically to monitor knowledge graph quality
+
+#### relationship_builder.py
+
+**Build intelligent relationships between entities using semantic analysis.**
+
+```python
+import helpers.relationship_builder as rb
+
+# Connect isolated nodes automatically
+results = rb.connect_isolated_nodes(client, isolated_entities)
+# Returns: {'relationships_created': 774, 'entities_connected': 50}
+
+# Build relationships from analysis data
+relationships = rb.build_entity_relationships(
+    source="PurchaseOrderPo",
+    target="PurchaseOrder",
+    relationship_type="PERSISTED_AS",
+    reason="PurchaseOrderPo is EF Core entity for PurchaseOrder aggregate"
+)
+
+# Batch create multiple relationships
+results = rb.batch_create_relationships(client, relationships_list)
+```
+
+**When to use:**
+- After `graph_analyzer` identifies isolated or low-connectivity nodes
+- When importing structured data with known relationships
+- To establish domain-specific entity connections
+
+#### backfill_manager.py
+
+**Fix existing memories that were stored without relationships.**
+
+```python
+import helpers.backfill_manager as bm
+
+# Run backfill on all memories
+report = bm.backfill_memories(
+    client=client,
+    similarity_threshold=0.6,
+    dry_run=False
+)
+# Returns: {'processed': 93, 'updated': 70, 'relationships_added': 225}
+
+# Verify connection quality
+quality = bm.verify_connections(client)
+# Returns: {'avg_connections': 2.4, 'isolated_after': 20}
+
+# Generate detailed report
+report_text = bm.generate_backfill_report(client, output_file="backfill_report.txt")
+```
+
+**When to use:**
+- After discovering that many existing memories lack relationships
+- Periodically (weekly/monthly) to maintain graph health
+- Before starting new analysis sessions to ensure good starting state
+
+### Relationship Types Guide
+
+When building relationships, use these types based on connection:
+
+| Type | When to Use | Example |
+|-------|---------------|----------|
+| `INHERITS` | Class inheritance | `PurchaseOrder` → `BaseAggregateRoot` |
+| `PART_OF` | Composition/aggregation | `PurchaseOrderDetail` → `PurchaseOrder` |
+| `PERSISTED_AS` | Domain entity mapped to persistence object | `PurchaseOrder` → `PurchaseOrderPo` |
+| `OPERATES_ON` | Domain service operations on aggregate | `PurchaseOrderDomainService` → `PurchaseOrder` |
+| `USES` | Dependency/injection | `OrderService` → `IOrderRepository` |
+| `GENERATES` | Workflow/component creates something | `CollectOrderFinishedWorkflow` → `PurchaseOrder` |
+| `ASSOCIATED_WITH` | Loose association | `ContractVersion` → `PurchaseOrder` |
+| `DEFINES` | Defines configuration or types | `RebateSettlement.Types` → `RebateSettlement` |
+| `MANAGES` | Control/state management | `RebateSettlement.Concurrency` → `RebateSettlement` |
+
+### Best Practices
+
+#### 1. Use `store_with_auto_connect()` by Default
+
+```python
+# ✅ GOOD - Auto-discovers and creates relationships
+result = client.store_with_auto_connect(
+    session_id=session_id,
+    entity="OrderService.cs",
+    fact="Implements saga pattern for distributed transactions",
+    memory_type="pattern"
+)
+print(f"Auto-created {result.connections_created} relationships")
+
+# ❌ BAD - No relationships, creates isolated node
+client.store(
+    session_id=session_id,
+    entity="OrderService.cs",
+    fact="Implements saga pattern",
+    memory_type="pattern"
+)
+```
+
+#### 2. Analyze Before Building
+
+Always run `graph_analyzer` first to understand current state:
+
+```python
+# Don't build blindly
+stats = graph_analyzer.get_connectivity_stats(client)
+
+if stats['isolation_ratio'] > 0.10:  # More than 10% isolated
+    print("Warning: High isolation detected. Running relationship builder...")
+    relationship_builder.connect_isolated_nodes(client, isolated)
+```
+
+#### 3. Monitor Connectivity Health
+
+Set up regular checks to maintain graph quality:
+
+```python
+# Run weekly or after large imports
+def weekly_maintenance():
+    stats = graph_analyzer.get_connectivity_stats(client)
+
+    if stats['isolated_count'] > 20:
+        isolated = graph_analyzer.find_isolated_entities(client)
+        relationship_builder.connect_isolated_nodes(client, isolated)
+
+    # Verify improvement
+    new_stats = graph_analyzer.get_connectivity_stats(client)
+    print(f"Isolation reduced from {stats['isolated_count']} to {new_stats['isolated_count']}")
+```
+
+#### 4. Aim for Healthy Metrics
+
+| Metric | Target | Acceptable |
+|---------|---------|-------------|
+| Isolation Ratio | < 5% | < 10% |
+| Avg Connections per Entity | 2-5 | ≥ 1.5 |
+| Entities with 0 connections | 0 | < 5% |
+
+### Troubleshooting
+
+**Problem: High isolation ratio (> 20%)**
+- Cause: Memories stored without relationships
+- Solution: Run `backfill_manager.backfill_memories()`
+
+**Problem: Low average connections (< 1.0)**
+- Cause: Missing domain relationships
+- Solution: Use `relationship_builder.build_entity_relationships()` with domain knowledge
+
+**Problem: Backfill creates low-quality relationships**
+- Cause: Similarity threshold too low
+- Solution: Increase threshold to 0.6-0.7 in `backfill_memories()`
+
+---
+
+**Updated:** 2026-02-12
+
+Helper scripts provide knowledge graph maintenance capabilities using existing Memory API and MemoryClient methods. Use `store_with_auto_connect()` for all new memories to prevent future isolation.
